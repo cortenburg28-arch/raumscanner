@@ -1,0 +1,7 @@
+Scans/
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+.DS_Store
+__pycache__/

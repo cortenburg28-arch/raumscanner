@@ -43,8 +43,11 @@ struct Keyframe: Sendable {
 /// - facing: cos des Winkels zwischen Flächennormale und Blickrichtung (1 = frontal, 0,1 = sehr schräg)
 /// - motion: Drehgeschwindigkeit der Kamera beim Aufnehmen in rad/s (hoch = Bewegungsunschärfe)
 func viewScore(distance: Float, facing: Float, motion: Float) -> Float {
-    // TODO(human): Bewertung festlegen
-    return 1
+    // Praktisch „nur der beste Blick zählt“: Mitteln mehrerer leicht versetzter Blicke (Posenfehler 1–3 cm) verschmiert.
+    // Gemessen am Raum-Scan 2026-12-07: ×1 (Mittel) → +20…200 % Schärfe; sichtbare Kanten, wo der beste Blick wechselt, nehmen wir in Kauf.
+    // Grundwert facing⁴/d²/(1 + motion/0.2), hoch 8. shortcut: sehr schlechte Blicke können auf 0 unterlaufen; sieht eine Ecke nur
+    // solche, füllt paint() sie von Nachbarn. Weichere Übergänge an Nahtstellen bräuchten echtes Überblenden (Texturatlas).
+    pow(facing, 32) / pow(distance, 16) / pow(1 + motion / 0.2, 8)
 }
 
 /// Ein Rohbild für die Auswertung auf dem Mac; alle zusammen stehen in frames.json im Ordner Documents/Rohdaten/<Zeit>/.

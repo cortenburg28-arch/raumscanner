@@ -1,5 +1,5 @@
 """Baut auf dem Mac aus den Rohdaten eine neue Form mit korrigierten Posen.
-Aufruf: python3 fusion.py <Rohdaten-Ordner> <Scan-Ordner>
+Aufruf: python3 fusion.py <Rohdaten-Ordner> <Scan-Ordner> [Start-Posen, z. B. frames-apple.json]
 1. Posen: jedes Tiefenbild per ICP (Punkt-zu-Ebene) an alle *zeitlich fernen* Bilder anlegen, Korrekturen über die Zeit glätten.
    Ziel: die zweite Runde fällt auf die erste – ohne Bildmuster, nur über die Tiefe (klappt auch an weißen Wänden).
    → <Rohdaten>/frames-icp.json
@@ -15,6 +15,20 @@ frames = json.load(open(f'{raw}/frames.json'))
 poses = np.array([np.array(f['pose']).reshape(4, 4).T for f in frames])
 t0 = time.time()
 def log(s): print(f'{time.time() - t0:6.1f} s  {s}', flush=True)
+
+def correction_rows(C):  # 4×4-Korrekturen ↔ Zeilen (Drehvektor, Verschiebung), zum Interpolieren über die Zeit
+    return np.hstack([Rotation.from_matrix(C[:, :3, :3]).as_rotvec(), C[:, :3, 3]])
+
+if len(sys.argv) > 3:  # Start-Posen, z. B. frames-apple.json (Photogrammetrie): driftärmer als ARKit, aber lückig
+    start = {f['image']: np.array(f['pose']).reshape(4, 4).T for f in json.load(open(f'{raw}/{sys.argv[3]}'))}
+    have = np.array([f['image'] in start for f in frames])
+    C = np.array([start[f['image']] @ np.linalg.inv(P) for f, P in zip(frames, poses) if f['image'] in start])
+    rows = correction_rows(C)
+    full = np.array([np.interp(np.arange(len(frames)), np.flatnonzero(have), rows[:, c]) for c in range(6)]).T  # Lücken: Nachbarn
+    for k in range(len(frames)):
+        D = np.eye(4); D[:3, :3] = Rotation.from_rotvec(full[k, :3]).as_matrix(); D[:3, 3] = full[k, 3:]
+        poses[k] = D @ poses[k]
+    log(f'Start-Posen aus {sys.argv[3]}: {have.sum()} von {len(frames)}, Rest interpoliert')
 
 def cam_points(f, step):
     """Tiefenpixel (hohe Sicherheit, 0,3–3 m) → Punkte im Kamerasystem (ARKit: Kamera schaut -z)."""
@@ -100,41 +114,41 @@ inside = sdf < 0
 corners = [(a, b, c) for a in (0, 1) for b in (0, 1) for c in (0, 1)]
 X, Y, Z = dims - 1
 def cube(a, b, c, arr): return arr[a:a + X, b:b + Y, c:c + Z]
-anyin = np.zeros((X, Y, Z), bool); allin = np.ones((X, Y, Z), bool); allseen = np.ones((X, Y, Z), bool)
+# Nur gesehene Gitterpunkte zählen; ungesehene sind „unbekannt“ (nicht „frei“) – früher mussten alle 8 gesehen sein → Löcher.
+anyin = np.zeros((X, Y, Z), bool); anyout = np.zeros((X, Y, Z), bool)
 for a, b, c in corners:
-    anyin |= cube(a, b, c, inside); allin &= cube(a, b, c, inside); allseen &= cube(a, b, c, seen)
-active = anyin & ~allin & allseen
+    anyin |= cube(a, b, c, inside & seen); anyout |= cube(a, b, c, ~inside & seen)
+active = anyin & anyout
 vid = -np.ones((X, Y, Z), np.int64); vid[active] = np.arange(active.sum())
 # Lage der Ecke im Würfel: Mittel der Nullstellen auf seinen 12 Kanten
 acc = np.zeros((active.sum(), 3)); cnt = np.zeros(active.sum())
 ai = np.argwhere(active)
 for (a0, b0, c0), (a1, b1, c1) in [(p, q) for p in corners for q in corners if sum(abs(np.subtract(p, q))) == 1 and p < q]:
     s0 = sdf[ai[:, 0] + a0, ai[:, 1] + b0, ai[:, 2] + c0]; s1 = sdf[ai[:, 0] + a1, ai[:, 1] + b1, ai[:, 2] + c1]
-    cross = (s0 < 0) != (s1 < 0)
+    k0 = seen[ai[:, 0] + a0, ai[:, 1] + b0, ai[:, 2] + c0]; k1 = seen[ai[:, 0] + a1, ai[:, 1] + b1, ai[:, 2] + c1]
+    cross = ((s0 < 0) != (s1 < 0)) & k0 & k1
     tt = np.where(cross, s0 / np.where(cross, s0 - s1, 1), 0)
     pos = np.array([a0, b0, c0]) + tt[:, None] * (np.array([a1, b1, c1]) - np.array([a0, b0, c0]))
     acc[cross] += pos[cross]; cnt[cross] += 1
-verts = lo + (ai + acc / cnt[:, None]) * vox
+verts = lo + (ai + np.where(cnt[:, None] > 0, acc / np.maximum(cnt, 1)[:, None], 0.5)) * vox
 faces = []
 for axis in range(3):  # Kante entlang axis zwischen Gitterpunkt g und g+e; die 4 Würfel drumherum bilden ein Viereck
     e = np.eye(3, dtype=int)[axis]; u, v = [x for x in range(3) if x != axis]
-    s0 = inside[tuple(slice(0, dims[i] - e[i]) for i in range(3))]; s1 = inside[tuple(slice(e[i], dims[i]) for i in range(3))]
-    g = np.argwhere(s0 != s1)
+    lo_s = tuple(slice(0, dims[i] - e[i]) for i in range(3)); hi_s = tuple(slice(e[i], dims[i]) for i in range(3))
+    g = np.argwhere((inside[lo_s] != inside[hi_s]) & seen[lo_s] & seen[hi_s])
     g = g[(g[:, u] >= 1) & (g[:, v] >= 1) & (g[:, u] < [X, Y, Z][u]) & (g[:, v] < [X, Y, Z][v]) & (g[:, axis] < [X, Y, Z][axis])]
     def at(du, dv):
         h = g.copy(); h[:, u] -= du; h[:, v] -= dv; return vid[h[:, 0], h[:, 1], h[:, 2]]
     q = np.stack([at(1, 1), at(0, 1), at(0, 0), at(1, 0)], 1)
-    q = q[(q >= 0).all(1)]
-    tris = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
-    faces.append(tris)
+    ok = (q >= 0).all(1); q = q[ok]
+    # Ins Freie zeigt die Kante selbst: liegt g innen, ist +axis frei, sonst -axis. Exakt statt aus verrauschtem Gradienten.
+    free = np.where(inside[g[ok, 0], g[ok, 1], g[ok, 2]], 1.0, -1.0)[:, None] * e
+    for tri in (q[:, [0, 1, 2]], q[:, [0, 2, 3]]):
+        n = np.cross(verts[tri[:, 1]] - verts[tri[:, 0]], verts[tri[:, 2]] - verts[tri[:, 0]])
+        flip = np.einsum('ij,ij->i', n, free) < 0
+        tri[flip] = tri[flip][:, [0, 2, 1]]
+        faces.append(tri)
 faces = np.concatenate(faces)
-# Drehsinn so, dass die Normale ins Freie zeigt (zur Kamera) – wie bei ARKit, sonst verwirft die Einfärbung die Ecken
-n = np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]])
-cen = (verts[faces].mean(1) - lo) / vox
-gi = np.clip(np.round(cen).astype(int), 1, dims - 2)
-grad = np.stack([sdf[tuple(gi.T + d[:, None])] - sdf[tuple(gi.T - d[:, None])] for d in np.eye(3, dtype=int)], 1)
-flip = np.einsum('ij,ij->i', n, grad) < 0
-faces[flip] = faces[flip][:, [0, 2, 1]]
 log(f'Form: {len(verts)} Ecken, {len(faces)} Dreiecke')
 
 os.makedirs(f'{scan}/fusion', exist_ok=True)

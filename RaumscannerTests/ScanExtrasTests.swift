@@ -220,3 +220,11 @@ private func look(_ g: inout CoverageGuide, _ f: SIMD3<Float>) { for _ in 0..<3 
     let back = try JSONDecoder().decode([RawFrame].self, from: JSONEncoder().encode(out))
     #expect(back[0].pose == out[0].pose)
 }
+
+@Test func naherFrontalerBlickZaehltAmMeisten() {
+    let best = viewScore(distance: 1, facing: 1, motion: 0)
+    #expect(best > 10 * viewScore(distance: 1, facing: 0.5, motion: 0))  // schräg (60°) fast ohne Gewicht
+    #expect(best > 3 * viewScore(distance: 2, facing: 1, motion: 0))     // doppelter Abstand: ¼
+    #expect(best > viewScore(distance: 1, facing: 1, motion: 0.4))       // verwackelt
+    #expect(viewScore(distance: 3.5, facing: 0.1, motion: 0.5) >= 0)
+}
